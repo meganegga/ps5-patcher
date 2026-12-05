@@ -11,13 +11,22 @@
 #define PORT 8090
 #define MAX_MATCHES 8192
 #define MAX_FILES 512
+#define APP_TITLE_ID "PPSA99890"
+#define APP_DIR "/data/PS5SaveStudio"
 
 typedef struct {
     long offset;
     int width;
+    int endian; /* 0 = LE, 1 = BE */
+    int mult;   /* 1 или 100 */
 } MatchEntry;
 
-/* Структура системного уведомления PS5 */
+typedef struct {
+    char path[512];
+    char game_name[128];
+    long size;
+} SaveItem;
+
 typedef struct {
     int type;
     int req_id;
@@ -37,17 +46,19 @@ typedef struct {
 } OrbisNotificationRequest;
 
 extern int sceKernelSendNotificationRequest(int device, OrbisNotificationRequest *req, size_t size, int blocking) __attribute__((weak));
+extern int sceAppInstUtilInitialize(void) __attribute__((weak));
+extern int sceAppInstUtilAppInstallTitleDir(const char *title_id, const char *install_path, void *arg) __attribute__((weak));
 
 static MatchEntry matches[MAX_MATCHES];
 static int match_count = 0;
 static char active_file[512] = {0};
-static char found_saves[MAX_FILES][512];
+static SaveItem found_saves[MAX_FILES];
 static int found_count = 0;
 
-/* Настройки плагина */
 static int cfg_auto_backup = 1;
-static int cfg_bit_mode = 0; /* 0 = 32+64 бит, 1 = 32 бит, 2 = 64 бит */
+static int cfg_bit_mode = 0;
 static int cfg_notify = 1;
+static int cfg_cents = 1;
 static char cfg_custom_dir[256] = "/data/saves";
 
 static void ps5_notify(const char *text) {
@@ -61,12 +72,89 @@ static void ps5_notify(const char *text) {
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
-static void send_str(int client, const char *s) {
-    if (s) send(client, s, strlen(s), 0);
+/* Авто-установка иконки программы на главный экран PS5 без PKG (как ShadowMount+) */
+static void register_home_screen_app(void) {
+    mkdir(APP_DIR, 0777);
+    mkdir(APP_DIR "/sce_sys", 0777);
+
+    FILE *fp = fopen(APP_DIR "/sce_sys/param.json", "wb");
+    if (fp) {
+        const char *param =
+            "{\n"
+            "  \"applicationCategoryType\": 0,\n"
+            "  \"attribute\": 0,\n"
+            "  \"contentBadgeType\": 0,\n"
+            "  \"contentId\": \"IV0000-" APP_TITLE_ID "_00-SAVESTUDIO000001\",\n"
+            "  \"contentVersion\": \"01.000.000\",\n"
+            "  \"localizedParameters\": {\n"
+            "    \"defaultLanguage\": \"ru-RU\",\n"
+            "    \"ru-RU\": { \"titleName\": \"PS5 Save Studio+\" },\n"
+            "    \"en-US\": { \"titleName\": \"PS5 Save Studio+\" }\n"
+            "  },\n"
+            "  \"masterVersion\": \"01.00\",\n"
+            "  \"titleId\": \"" APP_TITLE_ID "\"\n"
+            "}\n";
+        fwrite(param, 1, strlen(param), fp);
+        fclose(fp);
+    }
+
+    FILE *fh = fopen(APP_DIR "/index.html", "wb");
+    if (fh) {
+        const char *idx =
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            "<meta http-equiv='refresh' content='0;url=http://127.0.0'>"
+            "</head><body style='background:#050811;color:#00d4ff'>Loading...</body></html>";
+        fwrite(idx, 1, strlen(idx), fh);
+        fclose(fh);
+    }
+
+    if (sceAppInstUtilInitialize) sceAppInstUtilInitialize();
+    if (sceAppInstUtilAppInstallTitleDir) {
+        sceAppInstUtilAppInstallTitleDir(APP_TITLE_ID, APP_DIR, NULL);
+    }
+}
+static void resolve_game_title(const char *full_path, char *out_name, size_t max_len) {
+    const char *ppsa = strstr(full_path, "PPSA");
+    if (!ppsa) ppsa = strstr(full_path, "CUSA");
+    if (!ppsa) {
+        strncpy(out_name, "Системный / Локальный файл", max_len - 1);
+        return;
+    }
+
+    char tid[16] = {0};
+    strncpy(tid, ppsa, 9);
+
+    /* Пытаемся прочитать название игры из системной папки метаданных PS5 */
+    char meta_path[256];
+    snprintf(meta_path, sizeof(meta_path), "/user/appmeta/%s/param.json", tid);
+    FILE *f = fopen(meta_path, "rb");
+    if (!f) {
+        snprintf(meta_path, sizeof(meta_path), "/system_data/priv/appmeta/%s/param.json", tid);
+        f = fopen(meta_path, "rb");
+    }
+    if (f) {
+        char buf[4096] = {0};
+        fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        char *t = strstr(buf, "\"titleName\"");
+        if (t) {
+            char *q1 = strchr(t + 11, '"');
+            if (q1) {
+                char *q2 = strchr(q1 + 1, '"');
+                if (q2 && (size_t)(q2 - q1 - 1) < max_len - 16) {
+                    char title[96] = {0};
+                    strncpy(title, q1 + 1, q2 - q1 - 1);
+                    snprintf(out_name, max_len, "%s [%s]", title, tid);
+                    return;
+                }
+            }
+        }
+    }
+    snprintf(out_name, max_len, "Игра %s", tid);
 }
 
 static void scan_dir_recursive(const char *base_path, int depth) {
-    if (!base_path[0] || depth > 4 || found_count >= MAX_FILES) return;
+    if (!base_path[0] || depth > 5 || found_count >= MAX_FILES) return;
     DIR *d = opendir(base_path);
     if (!d) return;
 
@@ -80,9 +168,12 @@ static void scan_dir_recursive(const char *base_path, int depth) {
         if (stat(full, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
                 scan_dir_recursive(full, depth + 1);
-            } else if (S_ISREG(st.st_mode) && st.st_size >= 16 && st.st_size < 100 * 1024 * 1024) {
-                if (!strstr(dir->d_name, ".bak") && !strstr(dir->d_name, "param.sfo")) {
-                    strncpy(found_saves[found_count++], full, 511);
+            } else if (S_ISREG(st.st_mode) && st.st_size >= 16 && st.st_size < 120 * 1024 * 1024) {
+                if (!strstr(dir->d_name, ".bak") && !strstr(dir->d_name, "param.sfo") && !strstr(dir->d_name, "sce_")) {
+                    strncpy(found_saves[found_count].path, full, 511);
+                    found_saves[found_count].size = (long)st.st_size;
+                    resolve_game_title(full, found_saves[found_count].game_name, sizeof(found_saves[found_count].game_name));
+                    found_count++;
                 }
             }
         }
@@ -96,6 +187,14 @@ static void refresh_saves(void) {
     scan_dir_recursive("/mnt/sandbox", 0);
     scan_dir_recursive("/user/home", 0);
     scan_dir_recursive(cfg_custom_dir, 0);
+}
+
+static uint32_t swap32(uint32_t x) {
+    return ((x >> 24) & 0xff) | ((x << 8) & 0xff0000) | ((x >> 8) & 0xff00) | ((x << 24) & 0xff000000);
+}
+
+static uint64_t swap64(uint64_t x) {
+    return ((uint64_t)swap32((uint32_t)x) << 32) | swap32((uint32_t)(x >> 32));
 }
 
 static int backup_file(const char *path) {
@@ -132,13 +231,20 @@ static int restore_backup(const char *path) {
     fclose(dst);
     return 1;
 }
+
+static void add_match(long off, int w, int end, int m) {
+    if (match_count < MAX_MATCHES) {
+        matches[match_count++] = (MatchEntry){off, w, end, m};
+    }
+}
+
 static int scan_first(const char *path, uint64_t target) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (size <= 0 || size > 100 * 1024 * 1024) { fclose(f); return -1; }
+    if (size <= 0 || size > 120 * 1024 * 1024) { fclose(f); return -1; }
 
     uint8_t *buf = malloc(size);
     if (!buf) { fclose(f); return -1; }
@@ -151,11 +257,15 @@ static int scan_first(const char *path, uint64_t target) {
     for (long i = 0; i <= size - 4 && match_count < MAX_MATCHES; i++) {
         if (cfg_bit_mode == 0 || cfg_bit_mode == 1) {
             uint32_t v32 = *(uint32_t *)(buf + i);
-            if ((uint64_t)v32 == target) matches[match_count++] = (MatchEntry){i, 4};
+            if ((uint64_t)v32 == target) add_match(i, 4, 0, 1);
+            if ((uint64_t)swap32(v32) == target) add_match(i, 4, 1, 1);
+            if (cfg_cents && (uint64_t)v32 == target * 100) add_match(i, 4, 0, 100);
         }
-        if ((cfg_bit_mode == 0 || cfg_bit_mode == 2) && i <= size - 8 && match_count < MAX_MATCHES) {
+        if ((cfg_bit_mode == 0 || cfg_bit_mode == 2) && i <= size - 8) {
             uint64_t v64 = *(uint64_t *)(buf + i);
-            if (v64 == target) matches[match_count++] = (MatchEntry){i, 8};
+            if (v64 == target) add_match(i, 8, 0, 1);
+            if (swap64(v64) == target) add_match(i, 8, 1, 1);
+            if (cfg_cents && v64 == target * 100) add_match(i, 8, 0, 100);
         }
     }
     free(buf);
@@ -169,12 +279,19 @@ static int scan_next(uint64_t new_target) {
     int kept = 0;
     for (int i = 0; i < match_count; i++) {
         fseek(f, matches[i].offset, SEEK_SET);
+        uint64_t goal = new_target * (uint64_t)matches[i].mult;
         if (matches[i].width == 4) {
             uint32_t v32 = 0;
-            if (fread(&v32, 4, 1, f) == 1 && (uint64_t)v32 == new_target) matches[kept++] = matches[i];
+            if (fread(&v32, 4, 1, f) == 1) {
+                uint32_t cur = matches[i].endian ? swap32(v32) : v32;
+                if ((uint64_t)cur == goal) matches[kept++] = matches[i];
+            }
         } else {
             uint64_t v64 = 0;
-            if (fread(&v64, 8, 1, f) == 1 && v64 == new_target) matches[kept++] = matches[i];
+            if (fread(&v64, 8, 1, f) == 1) {
+                uint64_t cur = matches[i].endian ? swap64(v64) : v64;
+                if (cur == goal) matches[kept++] = matches[i];
+            }
         }
     }
     fclose(f);
@@ -189,16 +306,22 @@ static int patch_matches(uint64_t new_value) {
     if (!f) return -1;
     for (int i = 0; i < match_count; i++) {
         fseek(f, matches[i].offset, SEEK_SET);
+        uint64_t val = new_value * (uint64_t)matches[i].mult;
         if (matches[i].width == 4) {
-            uint32_t v32 = (uint32_t)new_value;
+            uint32_t v32 = (uint32_t)val;
+            if (matches[i].endian) v32 = swap32(v32);
             if (fwrite(&v32, 4, 1, f) != 1) break;
         } else {
-            if (fwrite(&new_value, 8, 1, f) != 1) break;
+            if (matches[i].endian) val = swap64(val);
+            if (fwrite(&val, 8, 1, f) != 1) break;
         }
     }
     fclose(f);
-    ps5_notify("PS5 Save Studio: Сумма в сохранении успешно изменена!");
+    ps5_notify("PS5 Save Studio+: Сохранение успешно пропатчено!");
     return match_count;
+}
+static void send_str(int client, const char *s) {
+    if (s) send(client, s, strlen(s), 0);
 }
 
 static void url_decode(char *dst, const char *src) {
@@ -224,10 +347,10 @@ static const char *HTML_HEAD =
 "<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
 "<title>PS5 Save Studio+</title><style>"
-":root{--bg:#050811;--card:rgba(16,24,44,0.88);--accent:#0070f3;--glow:#00d4ff;--text:#f8fafc;--muted:#94a3b8}"
+":root{--bg:#050811;--card:rgba(16,24,44,0.9);--accent:#0070f3;--glow:#00d4ff;--text:#f8fafc;--muted:#94a3b8}"
 "*{box-sizing:border-box;margin:0;padding:0}"
 "body{background:radial-gradient(circle at 50% 0%,#0e224d 0%,var(--bg) 75%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100vh;padding:24px 16px}"
-".wrap{max-width:740px;margin:0 auto}"
+".wrap{max-width:760px;margin:0 auto}"
 ".header{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,0.08)}"
 ".logo{font-size:23px;font-weight:800;letter-spacing:0.6px;background:linear-gradient(90deg,#fff,var(--glow));-webkit-background-clip:text;-webkit-text-fill-color:transparent}"
 ".badge{background:rgba(0,212,255,0.14);color:var(--glow);padding:5px 12px;border-radius:20px;font-size:12px;font-weight:700;border:1px solid rgba(0,212,255,0.3)}"
@@ -237,13 +360,13 @@ static const char *HTML_HEAD =
 ".status{background:linear-gradient(90deg,rgba(0,112,243,0.25),rgba(0,212,255,0.08));border-left:4px solid var(--glow);padding:14px 16px;border-radius:10px;margin-bottom:18px;font-size:14px;line-height:1.5}"
 ".stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:18px}"
 ".stat{background:var(--card);padding:12px;border-radius:12px;text-align:center;border:1px solid rgba(255,255,255,0.06)}"
-".stat b{display:block;font-size:17px;color:var(--glow);margin-top:4px;word-break:break-all}"
+".stat b{display:block;font-size:16px;color:var(--glow);margin-top:4px;word-break:break-all}"
 ".stat span{font-size:11px;color:var(--muted);text-transform:uppercase}"
 ".card{background:var(--card);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 12px 32px rgba(0,0,0,0.45)}"
 ".card h3{font-size:15px;color:#fff;margin-bottom:12px;display:flex;align-items:center;gap:8px}"
 ".step{background:var(--accent);color:#fff;width:22px;height:22px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px}"
 "label{display:block;font-size:13px;color:var(--muted);margin:10px 0 6px}"
-"select,input{width:100%;padding:13px 14px;background:#090e1c;color:#fff;border:1px solid rgba(255,255,255,0.14);border-radius:10px;font-size:15px;outline:none;transition:0.2s}"
+"select,input{width:100%;padding:13px 14px;background:#090e1c;color:#fff;border:1px solid rgba(255,255,255,0.14);border-radius:10px;font-size:14px;outline:none;transition:0.2s}"
 "select:focus,input:focus{border-color:var(--glow);box-shadow:0 0 0 3px rgba(0,212,255,0.16)}"
 ".btn{width:100%;padding:14px;margin-top:12px;border:none;border-radius:11px;font-size:15px;font-weight:700;color:#fff;cursor:pointer;background:linear-gradient(135deg,var(--accent),#0051cc);box-shadow:0 4px 15px rgba(0,112,243,0.35);transition:0.2s}"
 ".btn:hover{transform:translateY(-1px);filter:brightness(1.1)}"
@@ -254,11 +377,12 @@ static const char *HTML_HEAD =
 ".preset:hover{background:rgba(0,212,255,0.2);border-color:var(--glow)}"
 ".hidden{display:none}"
 "</style></head><body><div class='wrap'>"
-"<div class='header'><div class='logo'>PS5 SAVE STUDIO+</div><div class='badge'>DAEMON ACTIVE • :8090</div></div>"
+"<div class='header'><div class='logo'>PS5 SAVE STUDIO+</div><div class='badge'>APP REGISTERED • :8090</div></div>"
 "<div class='tabs'>"
 "<div class='tab active' id='t1' onclick='showTab(1)'>Редактор денег</div>"
 "<div class='tab' id='t2' onclick='showTab(2)'>Настройки и Бэкап</div>"
 "</div>";
+
 static void send_ui(int client, const char *status_msg) {
     refresh_saves();
     send_str(client, HTML_HEAD);
@@ -272,25 +396,28 @@ static void send_ui(int client, const char *status_msg) {
         "<div class='stats'>"
         "<div class='stat'><span>Сейвов найдено</span><b>%d</b></div>"
         "<div class='stat'><span>Активный файл</span><b>%s</b></div>"
-        "<div class='stat'><span>Адресов в памяти</span><b>%d</b></div>"
+        "<div class='stat'><span>Адресов найдено</span><b>%d</b></div>"
         "</div><div id='tab1'>",
         status_msg, found_count, short_name, match_count);
     send_str(client, top);
 
     send_str(client,
-        "<div class='card'><h3><span class='step'>1</span> Выбор сохранения и первичный поиск</h3>"
+        "<div class='card'><h3><span class='step'>1</span> Выбор игры и первичный поиск</h3>"
         "<form method='GET' action='/scan1'>"
-        "<label>Выберите обнаруженный файл сохранения на PS5:</label>"
+        "<label>Выберите игру и файл сохранения (распознаётся автоматически):</label>"
         "<select name='file'>");
 
     for (int i = 0; i < found_count; i++) {
-        char opt[640];
-        const char *sel = (strcmp(found_saves[i], active_file) == 0) ? " selected" : "";
-        snprintf(opt, sizeof(opt), "<option value='%s'%s>%s</option>", found_saves[i], sel, found_saves[i]);
+        char opt[800];
+        const char *sel = (strcmp(found_saves[i].path, active_file) == 0) ? " selected" : "";
+        const char *fname = strrchr(found_saves[i].path, '/');
+        fname = fname ? fname + 1 : found_saves[i].path;
+        snprintf(opt, sizeof(opt), "<option value='%s'%s>%s — %s (%ld КБ)</option>",
+                 found_saves[i].path, sel, found_saves[i].game_name, fname, found_saves[i].size / 1024);
         send_str(client, opt);
     }
     if (found_count == 0) {
-        send_str(client, "<option value=''>Файлы не найдены (проверьте /mnt/pfs или Настройки)</option>");
+        send_str(client, "<option value=''>Сохранения не найдены</option>");
     }
 
     send_str(client,
@@ -317,15 +444,20 @@ static void send_ui(int client, const char *status_msg) {
         "<button class='btn btn-green' type='submit'>Записать сумму в сохранение</button></form></div>"
         "</div><div id='tab2' class='hidden'>");
 
-    char cfg_html[2400];
+    char cfg_html[2600];
     snprintf(cfg_html, sizeof(cfg_html),
-        "<div class='card'><h3>Параметры плагина и сканера</h3>"
+        "<div class='card'><h3>Умный сканер и параметры плагина</h3>"
         "<form method='GET' action='/settings'>"
         "<label>Разрядность чисел при поиске:</label>"
         "<select name='mode'>"
-        "<option value='0'%s>Авто (32-бит + 64-бит)</option>"
+        "<option value='0'%s>Авто (32-бит + 64-бит + Big-Endian)</option>"
         "<option value='1'%s>Только 32-бит (игры до 2 млрд)</option>"
         "<option value='2'%s>Только 64-бит (современные игры)</option>"
+        "</select>"
+        "<label>Поиск в центах/копейках (значение x100):</label>"
+        "<select name='cents'>"
+        "<option value='1'%s>Включен (для игр с дробной валютой)</option>"
+        "<option value='0'%s>Выключен</option>"
         "</select>"
         "<label>Автоматический бэкап (.bak) перед записью:</label>"
         "<select name='bak'>"
@@ -347,6 +479,8 @@ static void send_ui(int client, const char *status_msg) {
         cfg_bit_mode == 0 ? " selected" : "",
         cfg_bit_mode == 1 ? " selected" : "",
         cfg_bit_mode == 2 ? " selected" : "",
+        cfg_cents == 1 ? " selected" : "",
+        cfg_cents == 0 ? " selected" : "",
         cfg_auto_backup == 1 ? " selected" : "",
         cfg_auto_backup == 0 ? " selected" : "",
         cfg_notify == 1 ? " selected" : "",
@@ -366,6 +500,8 @@ static void send_ui(int client, const char *status_msg) {
 }
 
 int main(void) {
+    register_home_screen_app();
+
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -373,7 +509,7 @@ int main(void) {
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return 1;
     listen(server_fd, 5);
 
-    ps5_notify("PS5 Save Studio+ запущен в фоне (порт 8090)");
+    ps5_notify("PS5 Save Studio+ добавлен на главный экран!");
 
     while (1) {
         int client = accept(server_fd, NULL, NULL);
@@ -381,7 +517,7 @@ int main(void) {
         char req[2048] = {0};
         if (recv(client, req, sizeof(req) - 1, 0) <= 0) { close(client); continue; }
 
-        char status[256] = "Демон активен. Выберите сохранение из списка ниже.";
+        char status[256] = "Плитка программы зарегистрирована на главном экране PS5.";
         char *query = strchr(req, '?');
 
         if (strncmp(req, "GET /scan1?", 11) == 0 && query) {
@@ -405,15 +541,16 @@ int main(void) {
         } else if (strncmp(req, "GET /restore", 12) == 0) {
             if (restore_backup(active_file)) {
                 snprintf(status, sizeof(status), "Оригинальный файл успешно восстановлен из .bak!");
-                ps5_notify("PS5 Save Studio: Бэкап восстановлен");
+                ps5_notify("PS5 Save Studio+: Бэкап восстановлен");
             } else {
                 snprintf(status, sizeof(status), "Ошибка: резервная копия .bak не найдена.");
             }
         } else if (strncmp(req, "GET /settings?", 14) == 0 && query) {
             char raw_dir[256] = {0};
-            int mode = 0, bak = 1, ntf = 1;
-            sscanf(query + 1, "mode=%d&bak=%d&ntf=%d&dir=%255[^& ]", &mode, &bak, &ntf, raw_dir);
+            int mode = 0, cents = 1, bak = 1, ntf = 1;
+            sscanf(query + 1, "mode=%d&cents=%d&bak=%d&ntf=%d&dir=%255[^& ]", &mode, &cents, &bak, &ntf, raw_dir);
             cfg_bit_mode = mode;
+            cfg_cents = cents;
             cfg_auto_backup = bak;
             cfg_notify = ntf;
             url_decode(cfg_custom_dir, raw_dir);
