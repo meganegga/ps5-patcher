@@ -998,7 +998,9 @@ int main(void) {
         } else if (strncmp(req, "GET /patch?", 11) == 0 && query) {
             double val = 0;
             sscanf(query + 1, "val=%lf", &val);
-            int patched = patch_matches(val);
+            int single_idx = -1;
+            sscanf(query + 1, "val=%lf&idx=%d", &val, &single_idx);
+            int patched = patch_matches(val, single_idx);
             snprintf(status, sizeof(status), "Успешно пропатчено <b>%d</b> адресов! %s",
                      patched, cfg_auto_backup ? "(Создан бэкап .bak)" : "");
         } else if (strncmp(req, "GET /savepreset?", 16) == 0 && query) {
