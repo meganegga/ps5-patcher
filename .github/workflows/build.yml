@@ -1,1 +1,32 @@
+name: Build PS5 ELF
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies and PS5 Payload SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang-18 lld-18 wget unzip
+          sudo ln -sf /usr/bin/clang-18 /usr/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/bin/ld.lld
+          wget -q https://github.com
+          sudo unzip -q ps5-payload-sdk.zip -d /opt
+
+      - name: Compile ELF
+        run: make PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+
+      - name: Upload ELF Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart_patcher_ps5
+          path: smart_patcher.elf
 
