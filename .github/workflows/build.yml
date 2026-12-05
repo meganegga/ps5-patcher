@@ -7,12 +7,19 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/ps5-payload-dev/sdk:latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install PS5 Payload SDK via APT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl gnupg make
+          curl -fsSL https://github.io | sudo gpg --dearmor -o /usr/share/keyrings/ps5-payload-dev.gpg
+          echo "deb [signed-by=/usr/share/keyrings/ps5-payload-dev.gpg] https://github.io any main" | sudo tee /etc/apt/sources.list.d/ps5-payload-dev.list
+          sudo apt-get update
+          sudo apt-get install -y ps5-payload-sdk
 
       - name: Compile ELF
         run: make PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
