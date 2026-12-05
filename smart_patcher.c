@@ -17,16 +17,49 @@ typedef struct {
     int width;
 } MatchEntry;
 
+/* Структура системного уведомления PS5 */
+typedef struct {
+    int type;
+    int req_id;
+    int priority;
+    int msg_id;
+    int target_id;
+    int user_id;
+    int unk1;
+    int unk2;
+    int app_id;
+    int error_num;
+    int unk3;
+    char use_icon_image_uri;
+    char message[1024];
+    char uri[1024];
+    char unkstr[1024];
+} OrbisNotificationRequest;
+
+extern int sceKernelSendNotificationRequest(int device, OrbisNotificationRequest *req, size_t size, int blocking) __attribute__((weak));
+
 static MatchEntry matches[MAX_MATCHES];
 static int match_count = 0;
 static char active_file[512] = {0};
 static char found_saves[MAX_FILES][512];
 static int found_count = 0;
 
-/* Настройки приложения */
+/* Настройки плагина */
 static int cfg_auto_backup = 1;
 static int cfg_bit_mode = 0; /* 0 = 32+64 бит, 1 = 32 бит, 2 = 64 бит */
+static int cfg_notify = 1;
 static char cfg_custom_dir[256] = "/data/saves";
+
+static void ps5_notify(const char *text) {
+    if (!cfg_notify || !sceKernelSendNotificationRequest) return;
+    OrbisNotificationRequest req;
+    memset(&req, 0, sizeof(req));
+    req.type = 0;
+    req.use_icon_image_uri = 1;
+    strncpy(req.message, text, sizeof(req.message) - 1);
+    strncpy(req.uri, "cxml://psnotification/tex_icon_system", sizeof(req.uri) - 1);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
 
 static void send_str(int client, const char *s) {
     if (s) send(client, s, strlen(s), 0);
@@ -60,6 +93,7 @@ static void scan_dir_recursive(const char *base_path, int depth) {
 static void refresh_saves(void) {
     found_count = 0;
     scan_dir_recursive("/mnt/pfs", 0);
+    scan_dir_recursive("/mnt/sandbox", 0);
     scan_dir_recursive("/user/home", 0);
     scan_dir_recursive(cfg_custom_dir, 0);
 }
@@ -98,7 +132,6 @@ static int restore_backup(const char *path) {
     fclose(dst);
     return 1;
 }
-
 static int scan_first(const char *path, uint64_t target) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
@@ -164,8 +197,10 @@ static int patch_matches(uint64_t new_value) {
         }
     }
     fclose(f);
+    ps5_notify("PS5 Save Studio: Сумма в сохранении успешно изменена!");
     return match_count;
 }
+
 static void url_decode(char *dst, const char *src) {
     char a, b;
     while (*src) {
@@ -188,38 +223,38 @@ static const char *HTML_HEAD =
 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
 "<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>PS5 Save Studio</title><style>"
-":root{--bg:#060913;--card:rgba(18,26,46,0.85);--accent:#0072ff;--glow:#00c6ff;--text:#f1f5f9;--muted:#94a3b8;--ok:#10b981;--warn:#f59e0b}"
+"<title>PS5 Save Studio+</title><style>"
+":root{--bg:#050811;--card:rgba(16,24,44,0.88);--accent:#0070f3;--glow:#00d4ff;--text:#f8fafc;--muted:#94a3b8}"
 "*{box-sizing:border-box;margin:0;padding:0}"
-"body{background:radial-gradient(circle at top,#0f1d3d 0%,var(--bg) 70%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100vh;padding:24px 16px}"
-".wrap{max-width:720px;margin:0 auto}"
+"body{background:radial-gradient(circle at 50% 0%,#0e224d 0%,var(--bg) 75%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100vh;padding:24px 16px}"
+".wrap{max-width:740px;margin:0 auto}"
 ".header{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,0.08)}"
-".logo{font-size:22px;font-weight:800;letter-spacing:0.5px;background:linear-gradient(90deg,#fff,var(--glow));-webkit-background-clip:text;-webkit-text-fill-color:transparent}"
-".badge{background:rgba(0,198,255,0.15);color:var(--glow);padding:5px 12px;border-radius:20px;font-size:12px;font-weight:700;border:1px solid rgba(0,198,255,0.3)}"
+".logo{font-size:23px;font-weight:800;letter-spacing:0.6px;background:linear-gradient(90deg,#fff,var(--glow));-webkit-background-clip:text;-webkit-text-fill-color:transparent}"
+".badge{background:rgba(0,212,255,0.14);color:var(--glow);padding:5px 12px;border-radius:20px;font-size:12px;font-weight:700;border:1px solid rgba(0,212,255,0.3)}"
 ".tabs{display:flex;gap:10px;margin-bottom:18px}"
 ".tab{flex:1;padding:12px;text-align:center;background:rgba(255,255,255,0.05);border-radius:12px;cursor:pointer;font-weight:600;color:var(--muted);border:1px solid transparent;transition:0.2s}"
-".tab.active{background:rgba(0,114,255,0.2);color:#fff;border-color:var(--accent);box-shadow:0 0 15px rgba(0,114,255,0.25)}"
-".status{background:linear-gradient(90deg,rgba(0,114,255,0.25),rgba(0,198,255,0.1));border-left:4px solid var(--glow);padding:14px 16px;border-radius:10px;margin-bottom:18px;font-size:14px;line-height:1.5}"
+".tab.active{background:rgba(0,112,243,0.22);color:#fff;border-color:var(--accent);box-shadow:0 0 18px rgba(0,112,243,0.28)}"
+".status{background:linear-gradient(90deg,rgba(0,112,243,0.25),rgba(0,212,255,0.08));border-left:4px solid var(--glow);padding:14px 16px;border-radius:10px;margin-bottom:18px;font-size:14px;line-height:1.5}"
 ".stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:18px}"
 ".stat{background:var(--card);padding:12px;border-radius:12px;text-align:center;border:1px solid rgba(255,255,255,0.06)}"
-".stat b{display:block;font-size:18px;color:var(--glow);margin-top:4px}"
+".stat b{display:block;font-size:17px;color:var(--glow);margin-top:4px;word-break:break-all}"
 ".stat span{font-size:11px;color:var(--muted);text-transform:uppercase}"
-".card{background:var(--card);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 10px 30px rgba(0,0,0,0.4)}"
+".card{background:var(--card);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 12px 32px rgba(0,0,0,0.45)}"
 ".card h3{font-size:15px;color:#fff;margin-bottom:12px;display:flex;align-items:center;gap:8px}"
 ".step{background:var(--accent);color:#fff;width:22px;height:22px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px}"
 "label{display:block;font-size:13px;color:var(--muted);margin:10px 0 6px}"
-"select,input{width:100%;padding:13px 14px;background:#0b1120;color:#fff;border:1px solid rgba(255,255,255,0.14);border-radius:10px;font-size:15px;outline:none;transition:0.2s}"
-"select:focus,input:focus{border-color:var(--glow);box-shadow:0 0 0 3px rgba(0,198,255,0.15)}"
-".btn{width:100%;padding:14px;margin-top:12px;border:none;border-radius:11px;font-size:15px;font-weight:700;color:#fff;cursor:pointer;background:linear-gradient(135deg,var(--accent),#0051cc);box-shadow:0 4px 15px rgba(0,114,255,0.35);transition:0.2s}"
+"select,input{width:100%;padding:13px 14px;background:#090e1c;color:#fff;border:1px solid rgba(255,255,255,0.14);border-radius:10px;font-size:15px;outline:none;transition:0.2s}"
+"select:focus,input:focus{border-color:var(--glow);box-shadow:0 0 0 3px rgba(0,212,255,0.16)}"
+".btn{width:100%;padding:14px;margin-top:12px;border:none;border-radius:11px;font-size:15px;font-weight:700;color:#fff;cursor:pointer;background:linear-gradient(135deg,var(--accent),#0051cc);box-shadow:0 4px 15px rgba(0,112,243,0.35);transition:0.2s}"
 ".btn:hover{transform:translateY(-1px);filter:brightness(1.1)}"
 ".btn-green{background:linear-gradient(135deg,#10b981,#059669);box-shadow:0 4px 15px rgba(16,185,129,0.35)}"
 ".btn-warn{background:linear-gradient(135deg,#f59e0b,#d97706);box-shadow:0 4px 15px rgba(245,158,11,0.3)}"
 ".presets{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}"
-".preset{background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.1);color:#e2e8f0;padding:8px 4px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer}"
-".preset:hover{background:rgba(0,198,255,0.2);border-color:var(--glow)}"
+".preset{background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.1);color:#e2e8f0;padding:9px 4px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer}"
+".preset:hover{background:rgba(0,212,255,0.2);border-color:var(--glow)}"
 ".hidden{display:none}"
 "</style></head><body><div class='wrap'>"
-"<div class='header'><div class='logo'>PS5 SAVE STUDIO</div><div class='badge'>ELF v2.0 • 127.0.0.1:8090</div></div>"
+"<div class='header'><div class='logo'>PS5 SAVE STUDIO+</div><div class='badge'>DAEMON ACTIVE • :8090</div></div>"
 "<div class='tabs'>"
 "<div class='tab active' id='t1' onclick='showTab(1)'>Редактор денег</div>"
 "<div class='tab' id='t2' onclick='showTab(2)'>Настройки и Бэкап</div>"
@@ -235,17 +270,17 @@ static void send_ui(int client, const char *status_msg) {
     snprintf(top, sizeof(top),
         "<div class='status'>%s</div>"
         "<div class='stats'>"
-        "<div class='stat'><span>Сейвов на PS5</span><b>%d</b></div>"
+        "<div class='stat'><span>Сейвов найдено</span><b>%d</b></div>"
         "<div class='stat'><span>Активный файл</span><b>%s</b></div>"
-        "<div class='stat'><span>Найдено адресов</span><b>%d</b></div>"
+        "<div class='stat'><span>Адресов в памяти</span><b>%d</b></div>"
         "</div><div id='tab1'>",
         status_msg, found_count, short_name, match_count);
     send_str(client, top);
 
     send_str(client,
-        "<div class='card'><h3><span class='step'>1</span> Выбор игры и первичный поиск</h3>"
+        "<div class='card'><h3><span class='step'>1</span> Выбор сохранения и первичный поиск</h3>"
         "<form method='GET' action='/scan1'>"
-        "<label>Выберите файл сохранения (сканируется автоматически):</label>"
+        "<label>Выберите обнаруженный файл сохранения на PS5:</label>"
         "<select name='file'>");
 
     for (int i = 0; i < found_count; i++) {
@@ -259,19 +294,19 @@ static void send_ui(int client, const char *status_msg) {
     }
 
     send_str(client,
-        "</select><label>Сколько денег сейчас в игре:</label>"
+        "</select><label>Текущее количество денег в игре:</label>"
         "<input type='number' name='val' placeholder='Например: 5420' required>"
         "<button class='btn' type='submit'>Найти значение в файле</button></form></div>"
 
         "<div class='card'><h3><span class='step'>2</span> Отсев лишних совпадений</h3>"
         "<form method='GET' action='/scan2'>"
-        "<label>Потратьте или заработайте деньги в игре и впишите новое число:</label>"
+        "<label>Потратьте или заработайте деньги в игре и введите новое число:</label>"
         "<input type='number' name='val' placeholder='Например: 5410' required>"
         "<button class='btn' type='submit'>Отсеять лишние адреса</button></form></div>"
 
         "<div class='card'><h3><span class='step'>3</span> Установка новой суммы</h3>"
         "<form method='GET' action='/patch'>"
-        "<label>Желаемое количество денег (или выберите шаблон):</label>"
+        "<label>Желаемая сумма (или выберите быстрый шаблон):</label>"
         "<input type='number' id='pval' name='val' value='1000000000' required>"
         "<div class='presets'>"
         "<button type='button' class='preset' onclick='setVal(1000000)'>1 МЛН</button>"
@@ -282,9 +317,9 @@ static void send_ui(int client, const char *status_msg) {
         "<button class='btn btn-green' type='submit'>Записать сумму в сохранение</button></form></div>"
         "</div><div id='tab2' class='hidden'>");
 
-    char cfg_html[2048];
+    char cfg_html[2400];
     snprintf(cfg_html, sizeof(cfg_html),
-        "<div class='card'><h3>Параметры сканирования и защиты</h3>"
+        "<div class='card'><h3>Параметры плагина и сканера</h3>"
         "<form method='GET' action='/settings'>"
         "<label>Разрядность чисел при поиске:</label>"
         "<select name='mode'>"
@@ -296,6 +331,11 @@ static void send_ui(int client, const char *status_msg) {
         "<select name='bak'>"
         "<option value='1'%s>Включен (рекомендуется)</option>"
         "<option value='0'%s>Выключен</option>"
+        "</select>"
+        "<label>Уведомления на экране PS5:</label>"
+        "<select name='ntf'>"
+        "<option value='1'%s>Включены</option>"
+        "<option value='0'%s>Выключены</option>"
         "</select>"
         "<label>Дополнительная папка поиска сейвов на PS5:</label>"
         "<input type='text' name='dir' value='%s'>"
@@ -309,6 +349,8 @@ static void send_ui(int client, const char *status_msg) {
         cfg_bit_mode == 2 ? " selected" : "",
         cfg_auto_backup == 1 ? " selected" : "",
         cfg_auto_backup == 0 ? " selected" : "",
+        cfg_notify == 1 ? " selected" : "",
+        cfg_notify == 0 ? " selected" : "",
         cfg_custom_dir);
     send_str(client, cfg_html);
 
@@ -331,13 +373,15 @@ int main(void) {
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return 1;
     listen(server_fd, 5);
 
+    ps5_notify("PS5 Save Studio+ запущен в фоне (порт 8090)");
+
     while (1) {
         int client = accept(server_fd, NULL, NULL);
         if (client < 0) continue;
         char req[2048] = {0};
         if (recv(client, req, sizeof(req) - 1, 0) <= 0) { close(client); continue; }
 
-        char status[256] = "Система готова. Выберите сохранение из списка ниже.";
+        char status[256] = "Демон активен. Выберите сохранение из списка ниже.";
         char *query = strchr(req, '?');
 
         if (strncmp(req, "GET /scan1?", 11) == 0 && query) {
@@ -361,15 +405,17 @@ int main(void) {
         } else if (strncmp(req, "GET /restore", 12) == 0) {
             if (restore_backup(active_file)) {
                 snprintf(status, sizeof(status), "Оригинальный файл успешно восстановлен из .bak!");
+                ps5_notify("PS5 Save Studio: Бэкап восстановлен");
             } else {
                 snprintf(status, sizeof(status), "Ошибка: резервная копия .bak не найдена.");
             }
         } else if (strncmp(req, "GET /settings?", 14) == 0 && query) {
             char raw_dir[256] = {0};
-            int mode = 0, bak = 1;
-            sscanf(query + 1, "mode=%d&bak=%d&dir=%255[^& ]", &mode, &bak, raw_dir);
+            int mode = 0, bak = 1, ntf = 1;
+            sscanf(query + 1, "mode=%d&bak=%d&ntf=%d&dir=%255[^& ]", &mode, &bak, &ntf, raw_dir);
             cfg_bit_mode = mode;
             cfg_auto_backup = bak;
+            cfg_notify = ntf;
             url_decode(cfg_custom_dir, raw_dir);
             snprintf(status, sizeof(status), "Настройки сохранены и применены.");
         }
