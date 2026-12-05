@@ -7,26 +7,23 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install PS5 Payload SDK via APT
+      - name: Install dependencies and PS5 Payload SDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl gnupg make
-          curl -fsSL https://github.io | sudo gpg --dearmor -o /usr/share/keyrings/ps5-payload-dev.gpg
-          echo "deb [signed-by=/usr/share/keyrings/ps5-payload-dev.gpg] https://github.io any main" | sudo tee /etc/apt/sources.list.d/ps5-payload-dev.list
-          sudo apt-get update
-          sudo apt-get install -y ps5-payload-sdk
+          sudo apt-get install -y build-essential clang-18 lld-18 wget
+          wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
+          sudo tar xf ps5-payload-dev.tar.gz -C /
 
       - name: Compile ELF
-        run: make PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+        run: /opt/ps5-payload-sdk/bin/prospero-clang -O2 -Wall smart_patcher.c -o smart_patcher.elf
 
       - name: Upload ELF Artifact
         uses: actions/upload-artifact@v4
         with:
           name: smart_patcher_ps5
           path: smart_patcher.elf
-
