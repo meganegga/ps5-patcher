@@ -6,10 +6,11 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 
 #define PORT 8090
 #define MAX_MATCHES 4096
-#define SAVE_MOUNT_DIR "/mnt/pfs"
+#define MAX_FILES 512
 
 typedef struct {
     long offset;
@@ -19,6 +20,39 @@ typedef struct {
 static MatchEntry matches[MAX_MATCHES];
 static int match_count = 0;
 static char active_file[512] = {0};
+static char found_saves[MAX_FILES][512];
+static int found_count = 0;
+
+static void scan_dir_recursive(const char *base_path, int depth) {
+    if (depth > 4 || found_count >= MAX_FILES) return;
+    DIR *d = opendir(base_path);
+    if (!d) return;
+
+    struct dirent *dir;
+    while ((dir = readdir(d)) != NULL && found_count < MAX_FILES) {
+        if (dir->d_name[0] == '.') continue;
+        char full[512];
+        snprintf(full, sizeof(full), "%s/%s", base_path, dir->d_name);
+
+        struct stat st;
+        if (stat(full, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                scan_dir_recursive(full, depth + 1);
+            } else if (S_ISREG(st.st_mode) && st.st_size >= 16 && st.st_size < 100 * 1024 * 1024) {
+                if (strstr(dir->d_name, ".bak") == NULL && strstr(dir->d_name, "param.sfo") == NULL) {
+                    strncpy(found_saves[found_count++], full, 511);
+                }
+            }
+        }
+    }
+    closedir(d);
+}
+
+static void refresh_saves(void) {
+    found_count = 0;
+    scan_dir_recursive("/mnt/pfs", 0);
+    scan_dir_recursive("/user/home", 0);
+}
 
 static void backup_file(const char *path) {
     char bak[520];
@@ -40,12 +74,16 @@ static int scan_first(const char *path, uint64_t target) {
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
+    if (size <= 0 || size > 100 * 1024 * 1024) { fclose(f); return -1; }
+
     uint8_t *buf = malloc(size);
     if (!buf) { fclose(f); return -1; }
     fread(buf, 1, size, f);
     fclose(f);
+
     match_count = 0;
     strncpy(active_file, path, sizeof(active_file) - 1);
+
     for (long i = 0; i <= size - 4 && match_count < MAX_MATCHES; i++) {
         uint32_t v32 = *(uint32_t *)(buf + i);
         if ((uint64_t)v32 == target) matches[match_count++] = (MatchEntry){i, 4};
@@ -115,47 +153,44 @@ static void url_decode(char *dst, const char *src) {
 }
 
 static void send_ui(int client, const char *status_msg) {
-    char html[16384];
-    char file_options[4096] = {0};
-    DIR *d = opendir(SAVE_MOUNT_DIR);
-    if (d) {
-        struct dirent *dir;
-        while ((dir = readdir(d)) != NULL) {
-            if (dir->d_name[0] == '.') continue;
-            char line[512];
-            snprintf(line, sizeof(line), "<option value=\"%s/%s\">%s</option>",
-                     SAVE_MOUNT_DIR, dir->d_name, dir->d_name);
-            strncat(file_options, line, sizeof(file_options) - strlen(file_options) - 1);
-        }
-        closedir(d);
+    refresh_saves();
+    char html[32768];
+    char options[16384] = {0};
+
+    for (int i = 0; i < found_count; i++) {
+        char line[600];
+        snprintf(line, sizeof(line), "<option value=\"%s\">%s</option>", found_saves[i], found_saves[i]);
+        strncat(options, line, sizeof(options) - strlen(options) - 1);
     }
+
     snprintf(html, sizeof(html),
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
         "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<style>body{background:#111;color:#eee;font-family:sans-serif;padding:20px;max-width:600px;margin:auto}"
+        "<style>body{background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:20px;max-width:650px;margin:auto}"
         "select,input,button{width:100%%;padding:12px;margin:8px 0;font-size:16px;border-radius:8px;border:none}"
-        "button{background:#0070f3;color:#fff;font-weight:bold;cursor:pointer}"
-        ".box{background:#1e1e1e;padding:15px;border-radius:10px;margin-top:15px}"
-        ".msg{background:#223;padding:12px;border-left:4px solid #0af;margin-bottom:15px}</style></head><body>"
-        "<h2>PS5 Smart Save Patcher</h2>"
-        "<div class='msg'>%s<br>Файл: <b>%s</b> | Совпадений: <b>%d</b></div>"
+        "button{background:#2563eb;color:#fff;font-weight:bold;cursor:pointer}"
+        ".box{background:#1e293b;padding:15px;border-radius:10px;margin-top:15px}"
+        ".msg{background:#0284c7;padding:12px;border-radius:8px;margin-bottom:15px}</style></head><body>"
+        "<h2>PS5 Auto Save Patcher</h2>"
+        "<div class='msg'>%s<br>Найдено файлов на PS5: <b>%d</b> | Совпадений: <b>%d</b></div>"
         "<div class='box'><form method='GET' action='/scan1'>"
-        "<label>1. Выберите файл сейва (из /mnt/pfs):</label>"
+        "<label>1. Выберите игру / файл сохранения:</label>"
         "<select name='file'>%s</select>"
-        "<label>Текущее кол-во денег в игре:</label>"
-        "<input type='number' name='val' placeholder='Например: 5420' required>"
-        "<button type='submit'>Шаг 1: Найти значение</button></form></div>"
+        "<label>Текущая сумма денег в игре:</label>"
+        "<input type='number' name='val' placeholder='Например: 5000' required>"
+        "<button type='submit'>Найти деньги в сейве</button></form></div>"
         "<div class='box'><form method='GET' action='/scan2'>"
-        "<label>2. Измените сумму в игре и введите новое число:</label>"
-        "<input type='number' name='val' placeholder='Например: 5410' required>"
-        "<button type='submit'>Шаг 2: Отсеять лишние адреса</button></form></div>"
+        "<label>2. Потратьте немного в игре и введите новое число:</label>"
+        "<input type='number' name='val' placeholder='Например: 4950' required>"
+        "<button type='submit'>Отсеять лишние адреса</button></form></div>"
         "<div class='box'><form method='GET' action='/patch'>"
         "<label>3. Сколько денег поставить:</label>"
         "<input type='number' name='val' value='1000000000' required>"
-        "<button type='submit' style='background:#16a34a'>Записать миллиард</button></form></div>"
+        "<button type='submit' style='background:#16a34a'>Поставить миллиард</button></form></div>"
         "</body></html>",
-        status_msg, active_file[0] ? active_file : "не выбран", match_count,
-        file_options[0] ? file_options : "<option>Сначала примонтируйте сейв в Garlic Save Manager</option>");
+        status_msg, found_count, match_count,
+        options[0] ? options : "<option>Сохранения не найдены</option>");
+
     send(client, html, strlen(html), 0);
 }
 
@@ -166,33 +201,36 @@ int main(void) {
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = INADDR_ANY, .sin_port = htons(PORT) };
     if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return 1;
     listen(server_fd, 5);
+
     while (1) {
         int client = accept(server_fd, NULL, NULL);
         if (client < 0) continue;
         char req[2048] = {0};
         recv(client, req, sizeof(req) - 1, 0);
-        char status[256] = "Готов к работе.";
+        char status[256] = "Автоматический поиск сохранений выполнен.";
         char *query = strchr(req, '?');
+
         if (strncmp(req, "GET /scan1?", 11) == 0 && query) {
             char raw_file[512] = {0}, file[512] = {0};
             uint64_t val = 0;
             sscanf(query + 1, "file=%511[^&]&val=%llu", raw_file, (unsigned long long *)&val);
             url_decode(file, raw_file);
             int found = scan_first(file, val);
-            snprintf(status, sizeof(status), "Первый поиск: найдено %d совпадений.", found);
+            snprintf(status, sizeof(status), "Найдено совпадений: %d", found);
         } else if (strncmp(req, "GET /scan2?", 11) == 0 && query) {
             uint64_t val = 0;
             sscanf(query + 1, "val=%llu", (unsigned long long *)&val);
             int left = scan_next(val);
-            snprintf(status, sizeof(status), "Отсев: осталось %d точных адресов.", left);
+            snprintf(status, sizeof(status), "После отсева осталось: %d", left);
         } else if (strncmp(req, "GET /patch?", 11) == 0 && query) {
             uint64_t val = 0;
             sscanf(query + 1, "val=%llu", (unsigned long long *)&val);
             int patched = patch_matches(val);
-            snprintf(status, sizeof(status), "Пропатчено %d адресов! Создан .bak бэкап.", patched);
+            snprintf(status, sizeof(status), "Готово! Пропатчено %d адресов (бэкап .bak создан).", patched);
         }
         send_ui(client, status);
         close(client);
     }
     return 0;
 }
+
